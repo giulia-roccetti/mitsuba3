@@ -112,7 +112,7 @@ endif()
 
 if (NOT EXISTS ${CMAKE_CURRENT_BINARY_DIR}/mitsuba.conf)
   # set(MI_DEFAULT_VARIANTS "scalar_rgb,scalar_spectral,cuda_ad_rgb,llvm_ad_rgb,llvm_ad_spectral" CACHE STRING "Default Mitsuba variants that should be included if no mitsuba.conf file exists")
-  set(MI_DEFAULT_VARIANTS "scalar_mono,scalar_mono_double,scalar_mono_polarized,scalar_mono_polarized_double,scalar_rgb,scalar_spectral,llvm_ad_rgb,llvm_ad_spectral_polarized" CACHE STRING "Default Mitsuba variants that should be included if no mitsuba.conf file exists")
+  set(MI_DEFAULT_VARIANTS "scalar_mono,scalar_mono_double,scalar_mono_polarized,scalar_mono_polarized_double,scalar_rgb,scalar_spectral,llvm_ad_rgb,llvm_ad_spectral,llvm_ad_spectral_polarized,cuda_ad_spectral,cuda_ad_spectral_polarized" CACHE STRING "Default Mitsuba variants that should be included if no mitsuba.conf file exists")
 
   string(REPLACE "," ";" MI_DEFAULT_VARIANTS "${MI_DEFAULT_VARIANTS}")
   message(STATUS "MI_DEFAULT_VARIANTS: ${MI_DEFAULT_VARIANTS}")

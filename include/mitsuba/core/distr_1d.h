@@ -513,6 +513,10 @@ public:
         return m_max;
     }
 
+    ScalarFloat min() const {
+        return m_min;
+    }
+
 private:
     void compute_cdf() {
         if (m_pdf.size() < 2)
@@ -541,6 +545,7 @@ private:
         m_normalization = dr::rcp(m_integral);
         m_inv_interval_size = dr::rcp(m_interval_size);
         m_max = dr::slice(dr::max(m_pdf));
+        m_min = dr::slice(dr::min(m_pdf));
         dr::make_opaque(m_valid, m_cdf, m_integral, m_normalization,
                         m_inv_interval_size);
     }
@@ -560,6 +565,7 @@ private:
                integral = 0.;
 
         m_max = pdf[0];
+        m_min = pdf[0];
         for (size_t i = 0; i < size - 1; ++i) {
             double y0 = (double) pdf[0],
                    y1 = (double) pdf[1];
@@ -567,6 +573,7 @@ private:
             double value = 0.5 * interval_size * (y0 + y1);
 
             m_max = dr::maximum(m_max, (ScalarFloat) y1);
+            m_min = dr::minimum(m_min, (ScalarFloat) y1);
 
             integral += value;
             cdf[i] = (ScalarFloat) integral;
@@ -607,6 +614,7 @@ private:
     ScalarVector2f m_range { 0.f, 0.f };
     Vector2u m_valid;
     ScalarFloat m_max = 0.f;
+    ScalarFloat m_min = 0.f;
 
     MI_TRAVERSE_CB(drjit::TraversableBase, m_pdf, m_cdf, m_integral,
                    m_normalization, m_interval_size, m_inv_interval_size,
@@ -881,6 +889,10 @@ public:
         return m_max;
     }
 
+    ScalarFloat min() const {
+        return m_min;
+    }
+
 private:
     void compute_cdf() {
         if (m_pdf.size() < 2)
@@ -914,6 +926,7 @@ private:
         dr::make_opaque(m_valid, m_integral, m_normalization);
         m_interval_size = dr::slice(dr::min(nodes_next - nodes_curr));
         m_max = dr::slice(dr::max(m_pdf));
+        m_min = dr::slice(dr::min(m_pdf));
     }
 
     void compute_cdf_scalar(const ScalarFloat *nodes, const ScalarFloat *pdf, size_t size) {
@@ -931,6 +944,7 @@ private:
         std::vector<ScalarFloat> cdf(size - 1);
 
         m_max = pdf[0];
+        m_min = pdf[0];
         for (size_t i = 0; i < size - 1; ++i) {
             double x0 = (double) nodes[0],
                    x1 = (double) nodes[1],
@@ -940,6 +954,7 @@ private:
             double value = 0.5 * (x1 - x0) * (y0 + y1);
 
             m_max = dr::maximum(m_max, (ScalarFloat) y1);
+            m_min = dr::minimum(m_min, (ScalarFloat) y1);
 
             m_range.x() = dr::minimum(m_range.x(), (ScalarFloat) x0);
             m_range.y() = dr::maximum(m_range.y(), (ScalarFloat) x1);
@@ -983,6 +998,7 @@ private:
     Vector2u m_valid;
     ScalarFloat m_interval_size = 0.f;
     ScalarFloat m_max = 0.f;
+    ScalarFloat m_min = 0.f;
 
     MI_TRAVERSE_CB(drjit::TraversableBase, m_nodes, m_pdf, m_cdf, m_integral,
                    m_normalization, m_valid)

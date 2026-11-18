@@ -143,6 +143,10 @@ public:
         return m_distr.max();
     }
 
+    ScalarFloat min() const override {
+        return m_distr.min();
+    }
+
     std::string to_string() const override {
         std::ostringstream oss;
         oss << "IrregularSpectrum[" << std::endl

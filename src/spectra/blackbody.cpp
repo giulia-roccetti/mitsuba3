@@ -259,6 +259,14 @@ public:
         return P;
     }
 
+    ScalarFloat min() const override {
+        auto planck = [&](ScalarFloat lambda) {
+            ScalarFloat lambda5 = dr::square(dr::square(lambda)) * lambda;
+            return 1e-9f * c0 / (lambda5 * (dr::exp(c1 / (lambda * m_temperature)) - 1.f));
+        };
+        return dr::minimum(planck(m_wavelength_range.x() * 1e-9f), planck(m_wavelength_range.y() * 1e-9f));
+    }
+
     std::string to_string() const override {
         std::ostringstream oss;
         oss << "BlackBodySpectrum[" << std::endl

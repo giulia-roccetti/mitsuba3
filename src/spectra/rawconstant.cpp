@@ -108,6 +108,10 @@ public:
         return dr::max_nested(m_value);
     }
 
+    ScalarFloat min() const override {
+        return dr::min_nested(m_value);
+    }
+
     void traverse(TraversalCallback *cb) override {
         cb->put("value", m_value, ParamFlags::Differentiable);
     }

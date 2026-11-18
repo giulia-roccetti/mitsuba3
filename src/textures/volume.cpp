@@ -80,6 +80,8 @@ public:
 
     ScalarFloat max() const override { return m_volume->max(); };
 
+    ScalarFloat min() const override { return m_volume->min(); };
+
     std::string to_string() const override {
         std::ostringstream oss;
         oss << "Volume[" << std::endl
