@@ -9,10 +9,6 @@
 #include <mitsuba/render/interaction.h>
 #include <mitsuba/render/shape.h>
 
-#if defined(MI_ENABLE_CUDA)
-    #include "optix/arectangle.cuh"
-#endif
-
 NAMESPACE_BEGIN(mitsuba)
 
 /**!
@@ -97,6 +93,12 @@ public:
     using typename Base::ScalarIndex;
 
     AnalyticalRectangle(const Properties &props) : Base(props) {
+        // No OptiX intersection program exists for this shape (Mitsuba's
+        // precompiled PTX only covers its built-in analytic shapes).
+        if constexpr (dr::is_cuda_v<Float>)
+            Throw("The arectangle shape is not supported in CUDA variants; "
+                  "use the rectangle shape instead.");
+
         if (props.get<bool>("flip_normals", false))
             m_to_world =
                 m_to_world.scalar() *
@@ -562,22 +564,6 @@ public:
         return dr::grad_enabled(m_frame) ||
                dr::grad_enabled(m_to_world.value());
     }
-
-#if defined(MI_ENABLE_CUDA)
-    using Base::m_optix_data_ptr;
-
-    void optix_prepare_geometry() override {
-        if constexpr (dr::is_cuda_v<Float>) {
-            if (!m_optix_data_ptr)
-                m_optix_data_ptr = jit_malloc(AllocType::Device, sizeof(OptixRectangleData));
-
-            OptixRectangleData data = { bbox(), m_to_world.scalar().inverse() };
-
-            jit_memcpy(JitBackend::CUDA, m_optix_data_ptr, &data,
-                       sizeof(OptixRectangleData));
-        }
-    }
-#endif
 
     std::string to_string() const override {
         using string::indent;
