@@ -353,12 +353,6 @@ public:
         std::tie(m_n_real, m_n_imag) = water_ior<Float, Spectrum, ScalarFloat>(
             m_ocean_props, m_wavelength, m_chlorinity);
 
-        if constexpr (is_spectral_v<Spectrum>) {
-            update_spectral();
-            m_coverage = eval_whitecap_coverage();
-            return;
-        }
-
         // Update Cox-Munk variables
         std::tie(m_sigma_c, m_sigma_u) =
             cox_munk_crosswind_upwind(m_wind_speed);
@@ -369,6 +363,12 @@ public:
             m_ocean_props, m_wavelength, m_pigmentation);
 
         std::tie(m_s_wind, m_c_wind) = dr::sincos(m_wind_direction);
+
+        if constexpr (is_spectral_v<Spectrum>) {
+            update_spectral();
+            m_coverage = eval_whitecap_coverage();
+            return;
+        }
 
         {
             // Pre-compute textures for the upwelling and downwelling
