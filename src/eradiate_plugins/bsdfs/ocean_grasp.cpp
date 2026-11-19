@@ -23,7 +23,9 @@ NAMESPACE_BEGIN(mitsuba)
  * - wavelength
    - |float|
    - Specifies the wavelength at which to evaluate the oceanic
-     reflectance. Range: [200, 4000] nm. Required
+     reflectance. Range: [200, 4000] nm. Required in monochromatic variants;
+     ignored in spectral variants, which evaluate the model at the wavelengths
+     of each ray.
    - |exposed|
 
  * - wind_speed
@@ -65,8 +67,10 @@ NAMESPACE_BEGIN(mitsuba)
    - —
 
 This plugin implements the oceanic reflection model originally detailed in
-:cite:`Litvinov2024AerosolSurfaceCharacterization`. Note that this model
-is monochromatic.
+:cite:`Litvinov2024AerosolSurfaceCharacterization`. In monochromatic
+variants, the whitecap reflectance is evaluated at the ``wavelength``
+parameter; in spectral variants, at each of the ray's wavelengths (the other
+terms take spectral textures in both cases).
 
 For the fundamental formulae defining the oceanic reflectance model, please
 refer to the Eradiate Scientific Handbook.
@@ -118,7 +122,11 @@ public:
      */
     GRASPOceanBSDF(const Properties &props) : Base(props) {
         // Retrieve parameters
-        m_wavelength = props.get<ScalarFloat>("wavelength");
+        if constexpr (is_spectral_v<Spectrum>)
+            // Not used: spectral variants evaluate at the ray's wavelengths
+            m_wavelength = props.get<ScalarFloat>("wavelength", 550.f);
+        else
+            m_wavelength = props.get<ScalarFloat>("wavelength");
         m_eta        = props.get_texture<Texture>("eta", 1.33f);
         m_k          = props.get_texture<Texture>("k", 0.f);
         m_ext_ior    = props.get_texture<Texture>("ext_ior", 1.000277f);
@@ -180,8 +188,14 @@ public:
      * @param wind_speed Speed of wind at mast height [m/s].
      * @return Float The whitecap reflectance.
      */
-    Float eval_whitecaps(Float wind_speed) const {
-        return whitecap_reflectance_frouin(Float(m_wavelength), wind_speed);
+    UnpolarizedSpectrum eval_whitecaps(const SurfaceInteraction3f &si,
+                                       Float wind_speed) const {
+        if constexpr (is_spectral_v<Spectrum>)
+            // At each of the ray's wavelengths
+            return whitecap_reflectance_frouin(UnpolarizedSpectrum(si.wavelengths),
+                                               UnpolarizedSpectrum(wind_speed));
+        else
+            return whitecap_reflectance_frouin(Float(m_wavelength), wind_speed);
     }
 
     /**
@@ -374,7 +388,7 @@ public:
         Float coverage   = whitecap_coverage_monahan(wind_speed);
 
         if (has_diffuse) {
-            whitecap_reflectance   = eval_whitecaps(wind_speed);
+            whitecap_reflectance   = eval_whitecaps(si, wind_speed);
             underlight_reflectance = eval_underlight(si, active);
 
             // Diffuse scattering implies no polarization.

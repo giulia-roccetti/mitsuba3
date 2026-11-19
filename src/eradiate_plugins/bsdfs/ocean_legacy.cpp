@@ -13,6 +13,19 @@
 // i.e. texture resolution
 #define MI_OCEAN_TRANSMITTANCE_RES 64
 
+// Spectral variants: wavelength grids [nm] of the precomputed terms.
+// Index of refraction, whitecap reflectance and underlight factor: 200-4000 nm
+// every 1 nm (the data tables are linear between integer-nm nodes, so this is
+// exact for the first two).
+#define MI_OCEAN_SPECTRAL_MIN 200.f
+#define MI_OCEAN_SPECTRAL_STEP 1.f
+#define MI_OCEAN_SPECTRAL_SIZE 3801
+// Transmittance textures: 400-700 nm (the underlight range) every 10 nm,
+// linear in wavelength between the slices.
+#define MI_OCEAN_TRANSMITTANCE_WMIN 400.f
+#define MI_OCEAN_TRANSMITTANCE_WSTEP 10.f
+#define MI_OCEAN_TRANSMITTANCE_WSIZE 31
+
 NAMESPACE_BEGIN(mitsuba)
 
 /**!
@@ -28,7 +41,9 @@ NAMESPACE_BEGIN(mitsuba)
  * - wavelength
    - |float|
    - Specifies the wavelength at which to evaluate the oceanic reflectance.
-     Range: [200, 4000] nm
+     Range: [200, 4000] nm. Required in monochromatic variants; ignored in
+     spectral variants, which evaluate the model at the wavelengths of each
+     ray (see below).
    - |exposed|
 
  * - wind_speed
@@ -86,8 +101,14 @@ NAMESPACE_BEGIN(mitsuba)
    - |exposed|
 
 This plugin implements the oceanic reflection model originally
-implemented in the 6S radiative transfer model. Note that this model
-is monochromatic.
+implemented in the 6S radiative transfer model. In monochromatic variants,
+the model is evaluated at the single ``wavelength`` parameter. In spectral
+variants, every wavelength-dependent term (index of refraction, whitecap
+reflectance, underlight and the transmittances that enter it) is evaluated at
+each of the ray's wavelengths, from tables precomputed on a 1 nm grid
+(transmittances: 10 nm grid over 400-700 nm, linearly interpolated). The
+choice between the diffuse and glint lobes when sampling uses the first
+(hero) wavelength.
 
 For the fundamental formulae defining the oceanic reflectance model, please
 refer to the Eradiate Scientific Handbook.
@@ -269,7 +290,11 @@ public:
      */
     OceanBSDF(const Properties &props) : Base(props) {
         // Retrieve parameters
-        m_wavelength     = props.get<ScalarFloat>("wavelength");
+        if constexpr (is_spectral_v<Spectrum>)
+            // Not used: spectral variants evaluate at the ray's wavelengths
+            m_wavelength = props.get<ScalarFloat>("wavelength", 550.f);
+        else
+            m_wavelength = props.get<ScalarFloat>("wavelength");
         m_wind_speed     = props.get<ScalarFloat>("wind_speed", 0.1f);
         m_wind_direction = props.get<ScalarFloat>("wind_direction", 0.f);
         m_chlorinity     = props.get<ScalarFloat>("chlorinity", 19.f);
@@ -328,6 +353,12 @@ public:
         std::tie(m_n_real, m_n_imag) = water_ior<Float, Spectrum, ScalarFloat>(
             m_ocean_props, m_wavelength, m_chlorinity);
 
+        if constexpr (is_spectral_v<Spectrum>) {
+            update_spectral();
+            m_coverage = eval_whitecap_coverage();
+            return;
+        }
+
         // Update Cox-Munk variables
         std::tie(m_sigma_c, m_sigma_u) =
             cox_munk_crosswind_upwind(m_wind_speed);
@@ -378,6 +409,135 @@ public:
     }
 
     /**
+     * @brief Spectral variants: tabulate the wavelength-dependent terms.
+     *
+     * Rows of ``m_spectral`` (each MI_OCEAN_SPECTRAL_SIZE long): real and
+     * imaginary index of refraction, whitecap effective reflectance and the
+     * underlight factor r_omega / ((n_r^2 + n_i^2) (1 - alpha r_omega)) (zero
+     * outside 400-700 nm, as 6SV). Down- and upwelling transmittance textures
+     * with one slice per MI_OCEAN_TRANSMITTANCE_WSTEP.
+     */
+    void update_spectral() {
+        constexpr size_t N = MI_OCEAN_SPECTRAL_SIZE;
+        std::vector<ScalarFloat> table(4 * N);
+        for (size_t i = 0; i < N; ++i) {
+            ScalarFloat wl = MI_OCEAN_SPECTRAL_MIN + MI_OCEAN_SPECTRAL_STEP * i;
+            auto [n_real, n_imag] = water_ior<Float, Spectrum, ScalarFloat>(
+                m_ocean_props, wl, m_chlorinity);
+            ScalarFloat underlight = 0.f;
+            if (wl >= 400.f && wl <= 700.f) {
+                ScalarFloat r = r_omega<Float, Spectrum, ScalarFloat>(
+                    m_ocean_props, wl, m_pigmentation);
+                underlight = (1.f / (dr::square(n_real) + dr::square(n_imag))) *
+                             r / (1.f - m_underlight_alpha * r);
+            }
+            table[i]         = n_real;
+            table[N + i]     = n_imag;
+            table[2 * N + i] = m_ocean_props.effective_reflectance(wl);
+            table[3 * N + i] = underlight;
+        }
+        m_spectral = dr::load<DynamicBuffer<Float>>(table.data(), table.size());
+
+        using FloatX = DynamicBuffer<ScalarFloat>;
+        FloatX zeniths = dr::maximum(
+            0.f, dr::linspace<FloatX>(0.f, 0.5f * dr::Pi<ScalarFloat>,
+                                      MI_OCEAN_TRANSMITTANCE_RES));
+        FloatX azimuths = dr::maximum(
+            0.f, dr::linspace<FloatX>(0.f, 2.f * dr::Pi<ScalarFloat>,
+                                      MI_OCEAN_TRANSMITTANCE_RES));
+        auto [zeniths_x, azimuths_y] = dr::meshgrid(zeniths, azimuths);
+
+        constexpr size_t M = MI_OCEAN_TRANSMITTANCE_RES * MI_OCEAN_TRANSMITTANCE_RES;
+        std::vector<ScalarFloat> down(MI_OCEAN_TRANSMITTANCE_WSIZE * M),
+                                 up(MI_OCEAN_TRANSMITTANCE_WSIZE * M);
+        for (size_t j = 0; j < MI_OCEAN_TRANSMITTANCE_WSIZE; ++j) {
+            ScalarFloat wl = MI_OCEAN_TRANSMITTANCE_WMIN + MI_OCEAN_TRANSMITTANCE_WSTEP * j;
+            auto [n_real, n_imag] = water_ior<Float, Spectrum, ScalarFloat>(
+                m_ocean_props, wl, m_chlorinity);
+            FloatX d = eval_ocean_transmittance<FloatX, Spectrum>(
+                zeniths_x, azimuths_y, n_real, n_imag, m_wind_speed, false,
+                m_shadowing);
+            FloatX u = eval_ocean_transmittance<FloatX, Spectrum>(
+                zeniths_x, azimuths_y, n_real, n_imag, m_wind_speed, true,
+                m_shadowing);
+            std::copy(d.data(), d.data() + M, down.data() + j * M);
+            std::copy(u.data(), u.data() + M, up.data() + j * M);
+        }
+
+        size_t shape[4] = { MI_OCEAN_TRANSMITTANCE_WSIZE, MI_OCEAN_TRANSMITTANCE_RES,
+                            MI_OCEAN_TRANSMITTANCE_RES, 1 };
+        m_downwelling_transmittance_spectral =
+            Texture3f(TensorXf(down.data(), 4, shape), m_accel, m_accel,
+                      dr::FilterMode::Linear, dr::WrapMode::Clamp);
+        m_upwelling_transmittance_spectral =
+            Texture3f(TensorXf(up.data(), 4, shape), m_accel, m_accel,
+                      dr::FilterMode::Linear, dr::WrapMode::Clamp);
+        dr::eval(m_spectral, m_downwelling_transmittance_spectral,
+                 m_upwelling_transmittance_spectral);
+    }
+
+    /// Spectral variants: row `row` of ``m_spectral`` at wavelength `wl` (linear).
+    Float spectral_term(size_t row, const Float &wl, Mask active) const {
+        Float x = (wl - MI_OCEAN_SPECTRAL_MIN) * (1.f / MI_OCEAN_SPECTRAL_STEP);
+        x = dr::clip(x, 0.f, ScalarFloat(MI_OCEAN_SPECTRAL_SIZE - 1));
+        UInt32 i = dr::minimum(UInt32(x), UInt32(MI_OCEAN_SPECTRAL_SIZE - 2));
+        Float t  = x - Float(i);
+        i += UInt32(row * MI_OCEAN_SPECTRAL_SIZE);
+        return dr::lerp(dr::gather<Float>(m_spectral, i, active),
+                        dr::gather<Float>(m_spectral, i + 1, active), t);
+    }
+
+    /// Spectral variants: row `row` of ``m_spectral`` at every ray wavelength.
+    UnpolarizedSpectrum spectral_term(size_t row, const SurfaceInteraction3f &si,
+                                      Mask active) const {
+        UnpolarizedSpectrum result;
+        for (size_t c = 0; c < dr::size_v<UnpolarizedSpectrum>; ++c)
+            result[c] = spectral_term(row, si.wavelengths[c], active);
+        return result;
+    }
+
+    /// Spectral variants: a transmittance texture at wavelength `wl`.
+    Float eval_transmittance_spectral(const Texture3f &data, const Float &cos_theta,
+                                      const Vector3f &v, const Float &wl) const {
+        Point3f uvw;
+        uvw.x() = (dr::acos(dr::clip(cos_theta, -0.999999999f, 0.999999999f)) * (dr::InvPi<Float> * 2.f));
+        uvw.y() =
+            (dr::atan2(v.y(), v.x()) - m_wind_direction) * dr::InvTwoPi<Float>;
+        uvw.y() = uvw.y() - (1.f * dr::floor(uvw.y()));
+        // Texel centres sit at the slice wavelengths
+        uvw.z() = ((wl - MI_OCEAN_TRANSMITTANCE_WMIN) * (1.f / MI_OCEAN_TRANSMITTANCE_WSTEP) + 0.5f) *
+                  (1.f / MI_OCEAN_TRANSMITTANCE_WSIZE);
+
+        using Data1 = dr::Array<Float, 1>;
+        return (m_accel ? data.template eval<Data1>(uvw)
+                        : data.template eval_nonaccel<Data1>(uvw)).x();
+    }
+
+    /**
+     * @brief Whitecap reflectance used to choose the lobe when sampling
+     * (spectral variants: at the first wavelength).
+     */
+    Float eval_whitecaps_sampling(const SurfaceInteraction3f &si, Mask active) const {
+        if constexpr (is_spectral_v<Spectrum>)
+            return m_coverage * spectral_term(2, si.wavelengths[0], active);
+        else
+            return eval_whitecaps();
+    }
+
+    /**
+     * @brief Downwelling transmittance used to choose the lobe when sampling
+     * (spectral variants: at the first wavelength).
+     */
+    Float eval_transmittance_sampling(const SurfaceInteraction3f &si,
+                                      const Float &cos_theta_i) const {
+        if constexpr (is_spectral_v<Spectrum>)
+            return eval_transmittance_spectral(m_downwelling_transmittance_spectral,
+                                               cos_theta_i, si.wi, si.wavelengths[0]);
+        else
+            return eval_transmittance(m_downwelling_transmittance, cos_theta_i, si.wi);
+    }
+
+    /**
      * @brief Evaluate the whitecap coverage.
      *
      * Evaluates the whitecap coverage at the provided wavelength and wind
@@ -418,7 +578,8 @@ public:
      * @param wo The outgoing direction of the light in graphics convention.
      * @return Float The sun glint reflectance.
      */
-    Spectrum eval_glint(const Vector3f &wi, const Vector3f &wo) const {
+    Spectrum eval_glint(const SurfaceInteraction3f &si, const Vector3f &wi,
+                        const Vector3f &wo, Mask active) const {
 
         Float cos_theta_i = Frame3f::cos_theta(wi),
               cos_theta_o = Frame3f::cos_theta(wo);
@@ -445,7 +606,22 @@ public:
         }
 
         Spectrum F;
-        if constexpr (is_polarized_v<Spectrum>) {
+        if constexpr (is_spectral_v<Spectrum>) {
+            UnpolarizedSpectrum n_real = spectral_term(0, si, active),
+                                n_imag = spectral_term(1, si, active);
+            if constexpr (is_polarized_v<Spectrum>) {
+                Complex2u n_ext(1.f, 0.f);
+                Complex2u n_water(n_real, n_imag);
+                F = fresnel_sunglint_polarized(n_ext, n_water, -wi, wo);
+            } else {
+                UnpolarizedSpectrum cos_chi =
+                    dr::clip(dr::dot(wo, m), -0.999999999f, 0.999999999f),
+                                    sin_chi = dr::clip(dr::sqrt(1.f - cos_chi * cos_chi),
+                                                       -0.999999999f, 0.999999999f);
+                F = fresnel_sunglint_legacy<UnpolarizedSpectrum>(n_real, n_imag,
+                                                                 cos_chi, sin_chi);
+            }
+        } else if constexpr (is_polarized_v<Spectrum>) {
             Complex2u n_ext(1.f, 0.f);
             Complex2u n_water(m_n_real, m_n_imag);
             F = fresnel_sunglint_polarized(n_ext, n_water, -wi, wo);
@@ -487,7 +663,24 @@ public:
      * @param wo The outgoing direction of the light.
      * @return Float The underwater light reflectance.
      */
-    Float eval_underlight(const Vector3f &wi, const Vector3f &wo) const {
+    UnpolarizedSpectrum eval_underlight(const SurfaceInteraction3f &si,
+                                        const Vector3f &wi, const Vector3f &wo,
+                                        Mask active) const {
+
+        if constexpr (is_spectral_v<Spectrum>) {
+            // Per wavelength; the factor is zero outside [400, 700] nm (6SV)
+            UnpolarizedSpectrum result;
+            for (size_t c = 0; c < dr::size_v<UnpolarizedSpectrum>; ++c) {
+                Float wl = si.wavelengths[c];
+                Float t_d = eval_transmittance_spectral(
+                    m_downwelling_transmittance_spectral, wi.z(), wi, wl);
+                Float t_u = eval_transmittance_spectral(
+                    m_upwelling_transmittance_spectral, wo.z(), wi, wl);
+                result[c] = dr::select(wl < 400.f || wl > 700.f, 0.f,
+                                       spectral_term(3, wl, active) * t_u * t_d);
+            }
+            return result;
+        }
 
         // Analogue to 6SV, we return 0.0 if the wavelength is outside the range
         // of [0.4, 0.7]
@@ -524,9 +717,8 @@ public:
             return { bs, 0.f };
 
         // Determine which component should be sampled
-        Float t_i =
-            eval_transmittance(m_downwelling_transmittance, cos_theta_i, si.wi);
-        Float whitecap      = eval_whitecaps();
+        Float t_i           = eval_transmittance_sampling(si, cos_theta_i);
+        Float whitecap      = eval_whitecaps_sampling(si, active);
         Float prob_diffuse  = whitecap + t_i * (1 - whitecap),
               prob_specular = (1.f - m_coverage);
 
@@ -611,8 +803,11 @@ public:
         Spectrum glint_reflectance(0.f);
 
         if (has_diffuse) {
-            whitecap_reflectance   = eval_whitecaps();
-            underlight_reflectance = eval_underlight(wo_hat, wi_hat);
+            if constexpr (is_spectral_v<Spectrum>)
+                whitecap_reflectance = m_coverage * spectral_term(2, si, active);
+            else
+                whitecap_reflectance = eval_whitecaps();
+            underlight_reflectance = eval_underlight(si, wo_hat, wi_hat, active);
             // Diffuse scattering implies no polarization.
             result += depolarizer<Spectrum>(
                 whitecap_reflectance + (1.f - whitecap_reflectance) * underlight_reflectance
@@ -623,7 +818,7 @@ public:
 
             if constexpr( is_polarized_v<Spectrum> ) {
                 // If sun glint is enabled, compute the glint reflectance
-                glint_reflectance = eval_glint(wo_hat, wi_hat);
+                glint_reflectance = eval_glint(si, wo_hat, wi_hat, active);
 
                 /* The Stokes reference frame vector of this matrix lies in the meridian plane
                 spanned by wi and n. */
@@ -646,7 +841,7 @@ public:
 
             } else {
                 // If sun glint is enabled, compute the glint reflectance
-                glint_reflectance = eval_glint(wo_hat, wi_hat);
+                glint_reflectance = eval_glint(si, wo_hat, wi_hat, active);
             }
 
             result += (1.f - m_coverage) * glint_reflectance;
@@ -695,9 +890,8 @@ public:
                      dr::none_or<false>(active)))
             return 0.f;
 
-        Float prob_whitecap = eval_whitecaps();
-        Float t_i =
-            eval_transmittance(m_downwelling_transmittance, cos_theta_i, si.wi);
+        Float prob_whitecap = eval_whitecaps_sampling(si, active);
+        Float t_i           = eval_transmittance_sampling(si, cos_theta_i);
 
         Float prob_diffuse  = t_i * (1.f - prob_whitecap) + prob_whitecap,
               prob_specular = (1.f - m_coverage);
@@ -784,6 +978,11 @@ private:
 
     Texture2f m_downwelling_transmittance;
     Texture2f m_upwelling_transmittance;
+
+    // Spectral variants: per-wavelength tables (see update_spectral())
+    DynamicBuffer<Float> m_spectral;
+    Texture3f m_downwelling_transmittance_spectral;
+    Texture3f m_upwelling_transmittance_spectral;
 
     OceanProperties<Float, Spectrum> m_ocean_props;
 
