@@ -25,6 +25,8 @@
 #define MI_OCEAN_TRANSMITTANCE_WMIN 400.f
 #define MI_OCEAN_TRANSMITTANCE_WSTEP 10.f
 #define MI_OCEAN_TRANSMITTANCE_WSIZE 31
+// Wind maps: least wind speed [m/s], the first tabulated one
+#define MI_OCEAN_WIND_MIN 0.01f
 
 NAMESPACE_BEGIN(mitsuba)
 
@@ -47,16 +49,27 @@ NAMESPACE_BEGIN(mitsuba)
    - |exposed|
 
  * - wind_speed
-   - |spectrum| or |texture|
+   - |float| or |texture|
    - Specifies the wind speed at which to evaluate the oceanic
-     reflectance. Range: [0, 37.54] m/s. Default: 0.1 m/s
+     reflectance. Range: [0, 37.54] m/s. Default: 0.1 m/s. A texture (e.g. a
+     single-channel ``bitmap`` with ``raw=true`` on the shape's uv) gives the
+     wind speed per surface point (a wind map); see below.
    - |exposed| |differentiable|
 
  * - wind_direction
-   - |float|
+   - |float| or |texture|
    - Specifies the wind direction at which to evaluate the oceanic reflectance
-     in North Left convention. Range: [0, 360]. Default: 0.0°
+     in North Left convention. Range: [0, 360]. Default: 0.0°. A texture gives
+     it per surface point (degrees, same convention).
    - |exposed| |differentiable|
+
+ * - wind_speed_max, wind_speed_step
+   - |float|
+   - Wind map only: the transmittance tables are tabulated over wind speed
+     from 0.01 m/s to ``wind_speed_max`` (default 37.54 m/s; give the map's
+     maximum to save setup time) every ``wind_speed_step`` (default 2 m/s), and
+     interpolated linearly in between. Map values are clamped to that range.
+   - —
 
  * - chlorinity
    - |float|
@@ -109,6 +122,13 @@ each of the ray's wavelengths, from tables precomputed on a 1 nm grid
 (transmittances: 10 nm grid over 400-700 nm, linearly interpolated). The
 choice between the diffuse and glint lobes when sampling uses the first
 (hero) wavelength.
+
+**Wind maps.** With a texture for ``wind_speed`` and/or ``wind_direction``,
+every wind-dependent term is evaluated at the surface point: the Cox-Munk
+slope variances and Gram-Charlier coefficients of the glint, its orientation,
+the whitecap coverage, and the down/upwelling transmittances of the
+underlight (interpolated in wind speed between the tabulated speeds). With
+numbers, the model is unchanged (one table, no interpolation).
 
 For the fundamental formulae defining the oceanic reflectance model, please
 refer to the Eradiate Scientific Handbook.
@@ -295,20 +315,29 @@ public:
             m_wavelength = props.get<ScalarFloat>("wavelength", 550.f);
         else
             m_wavelength = props.get<ScalarFloat>("wavelength");
-        m_wind_speed     = props.get<ScalarFloat>("wind_speed", 0.1f);
-        m_wind_direction = props.get<ScalarFloat>("wind_direction", 0.f);
+        if (props.has_property("wind_speed") &&
+            props.type("wind_speed") == Properties::Type::Object)
+            m_wind_speed_map = props.get_texture<Texture>("wind_speed");
+        else
+            m_wind_speed = props.get<ScalarFloat>("wind_speed", 0.1f);
+        if (props.has_property("wind_direction") &&
+            props.type("wind_direction") == Properties::Type::Object)
+            m_wind_direction_map = props.get_texture<Texture>("wind_direction");
+        else
+            m_wind_direction = props.get<ScalarFloat>("wind_direction", 0.f);
+        m_wind_speed_max  = props.get<ScalarFloat>("wind_speed_max", 37.54f);
+        m_wind_speed_step = props.get<ScalarFloat>("wind_speed_step", 2.f);
+        if (m_wind_speed_map && !(m_wind_speed_step > 0.f &&
+                                  m_wind_speed_max > MI_OCEAN_WIND_MIN))
+            Throw("ocean_legacy: need wind_speed_step > 0 and wind_speed_max > %f",
+                  MI_OCEAN_WIND_MIN);
         m_chlorinity     = props.get<ScalarFloat>("chlorinity", 19.f);
         m_pigmentation   = props.get<ScalarFloat>("pigmentation", 0.3f);
         m_component      = props.get<ScalarInt32>("component", 0);
         m_shadowing      = props.get<bool>("shadowing", true);
         m_accel          = props.get<bool>("accel", true);
 
-        // convert from North Left to East Right.
-        m_wind_direction = -m_wind_direction + 90.f;
-        // m_wind_direction % 360.
-        m_wind_direction = m_wind_direction - (360.f * dr::floor(m_wind_direction / 360.f));
-        // Degree to radians.
-        m_wind_direction = dr::deg_to_rad(m_wind_direction);
+        m_wind_direction = north_left_to_phi(m_wind_direction);
 
         update();
 
@@ -328,8 +357,14 @@ public:
 
     void traverse(TraversalCallback *cb) override {
         cb->put("wavelength", m_wavelength, ParamFlags::NonDifferentiable);
-        cb->put("wind_speed", m_wind_speed, ParamFlags::Differentiable);
-        cb->put("wind_direction", m_wind_direction, ParamFlags::Differentiable);
+        if (m_wind_speed_map)
+            cb->put("wind_speed", m_wind_speed_map.get(), ParamFlags::NonDifferentiable);
+        else
+            cb->put("wind_speed", m_wind_speed, ParamFlags::Differentiable);
+        if (m_wind_direction_map)
+            cb->put("wind_direction", m_wind_direction_map.get(), ParamFlags::NonDifferentiable);
+        else
+            cb->put("wind_direction", m_wind_direction, ParamFlags::Differentiable);
         cb->put("chlorinity", m_chlorinity, ParamFlags::Differentiable);
         cb->put("pigmentation", m_pigmentation, ParamFlags::Differentiable);
         cb->put("shadowing", m_shadowing, ParamFlags::NonDifferentiable);
@@ -338,6 +373,65 @@ public:
 
     void parameters_changed(const std::vector<std::string> &/*keys*/) override {
         update();
+    }
+
+    /// Wind direction: North Left degrees -> East Right radians in [0, 2 pi)
+    template <typename T> static T north_left_to_phi(T deg) {
+        T d = -deg + 90.f;
+        d = d - (360.f * dr::floor(d / 360.f));
+        return dr::deg_to_rad(d);
+    }
+
+    /// The wind at a surface point (direction: East Right radians)
+    struct WindState {
+        Float speed, sigma_c, sigma_u, coverage, phi, c, s;
+    };
+
+    WindState wind(const SurfaceInteraction3f &si, Mask active) const {
+        WindState w;
+        if (m_wind_speed_map) {
+            Float v = m_wind_speed_map->eval_1(si, active);
+            v = dr::select(dr::isfinite(v), v, MI_OCEAN_WIND_MIN);
+            w.speed = dr::clip(v, MI_OCEAN_WIND_MIN, m_wind_node_max);
+            auto [c2, u2] = cox_munk_crosswind_upwind(w.speed);
+            w.sigma_c  = dr::sqrt(c2);
+            w.sigma_u  = dr::sqrt(u2);
+            w.coverage = whitecap_coverage_monahan(w.speed);
+        } else {
+            w.speed    = m_wind_speed;
+            w.sigma_c  = m_sigma_c;
+            w.sigma_u  = m_sigma_u;
+            w.coverage = m_coverage;
+        }
+        if (m_wind_direction_map) {
+            w.phi = north_left_to_phi(m_wind_direction_map->eval_1(si, active));
+            std::tie(w.s, w.c) = dr::sincos(w.phi);
+        } else {
+            w.phi = m_wind_direction;
+            w.c   = m_c_wind;
+            w.s   = m_s_wind;
+        }
+        return w;
+    }
+
+    /// Wind speeds the transmittance tables are built at
+    std::vector<ScalarFloat> wind_nodes() const {
+        if (!m_wind_speed_map)
+            return { m_wind_speed };
+        size_t n = (size_t) dr::ceil((m_wind_speed_max - MI_OCEAN_WIND_MIN) /
+                                     m_wind_speed_step) + 1;
+        std::vector<ScalarFloat> w(n);
+        for (size_t j = 0; j < n; ++j)
+            w[j] = MI_OCEAN_WIND_MIN + j * m_wind_speed_step;
+        return w;
+    }
+
+    /// Fractional table index of a wind speed (0 without a map)
+    Float wind_index(const WindState &w) const {
+        if (m_n_wind == 1)
+            return Float(0.f);
+        return dr::clip((w.speed - MI_OCEAN_WIND_MIN) * (1.f / m_wind_speed_step),
+                        0.f, ScalarFloat(m_n_wind - 1));
     }
 
 
@@ -372,7 +466,8 @@ public:
 
         {
             // Pre-compute textures for the upwelling and downwelling
-            // transmittances of radiance in the water body.
+            // transmittances of radiance in the water body, one slice per
+            // tabulated wind speed.
             using FloatX = DynamicBuffer<ScalarFloat>;
 
             FloatX zeniths = dr::maximum(
@@ -383,21 +478,30 @@ public:
                                          MI_OCEAN_TRANSMITTANCE_RES));
             auto [zeniths_x, azimuths_y] = dr::meshgrid(zeniths, azimuths);
 
-            FloatX downwelling = eval_ocean_transmittance<FloatX, Spectrum>(
-                zeniths_x, azimuths_y, m_n_real, m_n_imag, m_wind_speed, false,
-                m_shadowing);
-            FloatX upwelling = eval_ocean_transmittance<FloatX, Spectrum>(
-                zeniths_x, azimuths_y, m_n_real, m_n_imag, m_wind_speed, true,
-                m_shadowing);
+            std::vector<ScalarFloat> nodes = wind_nodes();
+            m_n_wind = nodes.size();
+            m_wind_node_max = nodes.back();
+            constexpr size_t M = MI_OCEAN_TRANSMITTANCE_RES * MI_OCEAN_TRANSMITTANCE_RES;
+            std::vector<ScalarFloat> down(m_n_wind * M), up(m_n_wind * M);
+            for (size_t j = 0; j < m_n_wind; ++j) {
+                FloatX d = eval_ocean_transmittance<FloatX, Spectrum>(
+                    zeniths_x, azimuths_y, m_n_real, m_n_imag, nodes[j], false,
+                    m_shadowing);
+                FloatX u = eval_ocean_transmittance<FloatX, Spectrum>(
+                    zeniths_x, azimuths_y, m_n_real, m_n_imag, nodes[j], true,
+                    m_shadowing);
+                std::copy(d.data(), d.data() + M, down.data() + j * M);
+                std::copy(u.data(), u.data() + M, up.data() + j * M);
+            }
 
-            size_t shape[3] = { MI_OCEAN_TRANSMITTANCE_RES,
+            size_t shape[4] = { m_n_wind, MI_OCEAN_TRANSMITTANCE_RES,
                                 MI_OCEAN_TRANSMITTANCE_RES, 1 };
 
             m_downwelling_transmittance =
-                Texture2f(TensorXf(downwelling.data(), 3, shape), m_accel,
+                Texture3f(TensorXf(down.data(), 4, shape), m_accel,
                         m_accel, dr::FilterMode::Linear, dr::WrapMode::Clamp);
             m_upwelling_transmittance =
-                Texture2f(TensorXf(upwelling.data(), 3, shape), m_accel,
+                Texture3f(TensorXf(up.data(), 4, shape), m_accel,
                         m_accel, dr::FilterMode::Linear, dr::WrapMode::Clamp);
 
             dr::eval(m_downwelling_transmittance);
@@ -447,24 +551,31 @@ public:
                                       MI_OCEAN_TRANSMITTANCE_RES));
         auto [zeniths_x, azimuths_y] = dr::meshgrid(zeniths, azimuths);
 
+        // One block of wavelength slices per tabulated wind speed, stacked
+        // along the texture's depth
+        std::vector<ScalarFloat> nodes = wind_nodes();
+        m_n_wind = nodes.size();
+        m_wind_node_max = nodes.back();
         constexpr size_t M = MI_OCEAN_TRANSMITTANCE_RES * MI_OCEAN_TRANSMITTANCE_RES;
-        std::vector<ScalarFloat> down(MI_OCEAN_TRANSMITTANCE_WSIZE * M),
-                                 up(MI_OCEAN_TRANSMITTANCE_WSIZE * M);
-        for (size_t j = 0; j < MI_OCEAN_TRANSMITTANCE_WSIZE; ++j) {
+        constexpr size_t NL = MI_OCEAN_TRANSMITTANCE_WSIZE;
+        std::vector<ScalarFloat> down(m_n_wind * NL * M), up(m_n_wind * NL * M);
+        for (size_t j = 0; j < NL; ++j) {
             ScalarFloat wl = MI_OCEAN_TRANSMITTANCE_WMIN + MI_OCEAN_TRANSMITTANCE_WSTEP * j;
             auto [n_real, n_imag] = water_ior<Float, Spectrum, ScalarFloat>(
                 m_ocean_props, wl, m_chlorinity);
-            FloatX d = eval_ocean_transmittance<FloatX, Spectrum>(
-                zeniths_x, azimuths_y, n_real, n_imag, m_wind_speed, false,
-                m_shadowing);
-            FloatX u = eval_ocean_transmittance<FloatX, Spectrum>(
-                zeniths_x, azimuths_y, n_real, n_imag, m_wind_speed, true,
-                m_shadowing);
-            std::copy(d.data(), d.data() + M, down.data() + j * M);
-            std::copy(u.data(), u.data() + M, up.data() + j * M);
+            for (size_t b = 0; b < m_n_wind; ++b) {
+                FloatX d = eval_ocean_transmittance<FloatX, Spectrum>(
+                    zeniths_x, azimuths_y, n_real, n_imag, nodes[b], false,
+                    m_shadowing);
+                FloatX u = eval_ocean_transmittance<FloatX, Spectrum>(
+                    zeniths_x, azimuths_y, n_real, n_imag, nodes[b], true,
+                    m_shadowing);
+                std::copy(d.data(), d.data() + M, down.data() + (b * NL + j) * M);
+                std::copy(u.data(), u.data() + M, up.data() + (b * NL + j) * M);
+            }
         }
 
-        size_t shape[4] = { MI_OCEAN_TRANSMITTANCE_WSIZE, MI_OCEAN_TRANSMITTANCE_RES,
+        size_t shape[4] = { m_n_wind * NL, MI_OCEAN_TRANSMITTANCE_RES,
                             MI_OCEAN_TRANSMITTANCE_RES, 1 };
         m_downwelling_transmittance_spectral =
             Texture3f(TensorXf(down.data(), 4, shape), m_accel, m_accel,
@@ -498,30 +609,47 @@ public:
 
     /// Spectral variants: a transmittance texture at wavelength `wl`.
     Float eval_transmittance_spectral(const Texture3f &data, const Float &cos_theta,
-                                      const Vector3f &v, const Float &wl) const {
+                                      const Vector3f &v, const Float &wl,
+                                      const WindState &w) const {
         Point3f uvw;
         uvw.x() = (dr::acos(dr::clip(cos_theta, -0.999999999f, 0.999999999f)) * (dr::InvPi<Float> * 2.f));
         uvw.y() =
-            (dr::atan2(v.y(), v.x()) - m_wind_direction) * dr::InvTwoPi<Float>;
+            (dr::atan2(v.y(), v.x()) - w.phi) * dr::InvTwoPi<Float>;
         uvw.y() = uvw.y() - (1.f * dr::floor(uvw.y()));
-        // Texel centres sit at the slice wavelengths
-        uvw.z() = ((wl - MI_OCEAN_TRANSMITTANCE_WMIN) * (1.f / MI_OCEAN_TRANSMITTANCE_WSTEP) + 0.5f) *
-                  (1.f / MI_OCEAN_TRANSMITTANCE_WSIZE);
+        // Texel centres sit at the slice wavelengths, clamped into the block
+        constexpr size_t NL = MI_OCEAN_TRANSMITTANCE_WSIZE;
+        Float xl = dr::clip((wl - MI_OCEAN_TRANSMITTANCE_WMIN) * (1.f / MI_OCEAN_TRANSMITTANCE_WSTEP),
+                            0.f, ScalarFloat(NL - 1));
 
         using Data1 = dr::Array<Float, 1>;
-        return (m_accel ? data.template eval<Data1>(uvw)
-                        : data.template eval_nonaccel<Data1>(uvw)).x();
+        auto look = [&](const Point3f &p) {
+            return (m_accel ? data.template eval<Data1>(p)
+                            : data.template eval_nonaccel<Data1>(p)).x();
+        };
+        if (m_n_wind == 1) {
+            uvw.z() = (xl + 0.5f) * (1.f / NL);
+            return look(uvw);
+        }
+        // linear between the two tabulated speeds around this point's
+        Float t  = wind_index(w);
+        Float j0 = dr::minimum(dr::floor(t), ScalarFloat(m_n_wind - 2));
+        ScalarFloat inv = 1.f / ScalarFloat(m_n_wind * NL);
+        Point3f p0 = uvw, p1 = uvw;
+        p0.z() = (j0 * ScalarFloat(NL) + xl + 0.5f) * inv;
+        p1.z() = ((j0 + 1.f) * ScalarFloat(NL) + xl + 0.5f) * inv;
+        return dr::lerp(look(p0), look(p1), t - j0);
     }
 
     /**
      * @brief Whitecap reflectance used to choose the lobe when sampling
      * (spectral variants: at the first wavelength).
      */
-    Float eval_whitecaps_sampling(const SurfaceInteraction3f &si, Mask active) const {
+    Float eval_whitecaps_sampling(const SurfaceInteraction3f &si, const WindState &w,
+                                  Mask active) const {
         if constexpr (is_spectral_v<Spectrum>)
-            return m_coverage * spectral_term(2, si.wavelengths[0], active);
+            return w.coverage * spectral_term(2, si.wavelengths[0], active);
         else
-            return eval_whitecaps();
+            return eval_whitecaps(w);
     }
 
     /**
@@ -529,12 +657,13 @@ public:
      * (spectral variants: at the first wavelength).
      */
     Float eval_transmittance_sampling(const SurfaceInteraction3f &si,
-                                      const Float &cos_theta_i) const {
+                                      const Float &cos_theta_i,
+                                      const WindState &w) const {
         if constexpr (is_spectral_v<Spectrum>)
             return eval_transmittance_spectral(m_downwelling_transmittance_spectral,
-                                               cos_theta_i, si.wi, si.wavelengths[0]);
+                                               cos_theta_i, si.wi, si.wavelengths[0], w);
         else
-            return eval_transmittance(m_downwelling_transmittance, cos_theta_i, si.wi);
+            return eval_transmittance(m_downwelling_transmittance, cos_theta_i, si.wi, w);
     }
 
     /**
@@ -557,15 +686,13 @@ public:
      *
      * @return Float The whitecap reflectance.
      */
-    Float eval_whitecaps() const {
+    Float eval_whitecaps(const WindState &w) const {
         // Proper interpolation of the effective reflectance
         ScalarFloat eff_reflectance =
             m_ocean_props.effective_reflectance(m_wavelength);
 
         // Compute the whitecap reflectance
-        ScalarFloat whitecap_reflectance = m_coverage * eff_reflectance;
-
-        return whitecap_reflectance;
+        return w.coverage * eff_reflectance;
     }
 
     /**
@@ -579,28 +706,28 @@ public:
      * @return Float The sun glint reflectance.
      */
     Spectrum eval_glint(const SurfaceInteraction3f &si, const Vector3f &wi,
-                        const Vector3f &wo, Mask active) const {
+                        const Vector3f &wo, const WindState &w, Mask active) const {
 
         Float cos_theta_i = Frame3f::cos_theta(wi),
               cos_theta_o = Frame3f::cos_theta(wo);
 
         MicrofacetDistribution distr(MicrofacetType::Beckmann,
-                                     dr::SqrtTwo<Float> * Float(m_sigma_u),
-                                     dr::SqrtTwo<Float> * Float(m_sigma_c),
+                                     dr::SqrtTwo<Float> * w.sigma_u,
+                                     dr::SqrtTwo<Float> * w.sigma_c,
                                      true);
 
         Vector3f m = dr::normalize(wi + wo);
         // rotate to the axis aligned frame
-        Vector3f m_rot  = rotate_wind_direction<false>(m);
+        Vector3f m_rot  = rotate_wind_direction<false>(m, w);
 
         Float D = distr.eval(m_rot);
-        D *= cox_munk_gram_charlier_coef<Float>(m_wind_speed,
-                                          m_sigma_u, m_sigma_c, m_rot);
+        D *= cox_munk_gram_charlier_coef<Float>(w.speed,
+                                          w.sigma_u, w.sigma_c, m_rot);
         Float result = D / (4.f * cos_theta_i * cos_theta_o);
 
         if (m_shadowing) {
-            Vector3f wi_rot = rotate_wind_direction<false>(wi);
-            Vector3f wo_rot  = rotate_wind_direction<false>(wo);
+            Vector3f wi_rot = rotate_wind_direction<false>(wi, w);
+            Vector3f wo_rot  = rotate_wind_direction<false>(wo, w);
             Float G = distr.G_height_correlated(wi_rot, wo_rot, m_rot);
             result *= G;
         }
@@ -638,14 +765,15 @@ public:
         return result * F * dr::Pi<Float>;
     }
 
-    Float eval_transmittance(const Texture2f &data, const Float &cos_theta,
-                             const Vector3f &v) const {
-        Point2f uv;
+    Float eval_transmittance(const Texture3f &data, const Float &cos_theta,
+                             const Vector3f &v, const WindState &w) const {
+        Point3f uv;
 
         uv.x() = (dr::acos(dr::clip(cos_theta, -0.999999999f, 0.999999999f)) * (dr::InvPi<Float> * 2.f));
         uv.y() =
-            (dr::atan2(v.y(), v.x()) - m_wind_direction) * dr::InvTwoPi<Float>;
+            (dr::atan2(v.y(), v.x()) - w.phi) * dr::InvTwoPi<Float>;
         uv.y() = uv.y() - (1.f * dr::floor(uv.y())); // equivalent to uv.y % 1.f
+        uv.z() = (wind_index(w) + 0.5f) * (1.f / ScalarFloat(m_n_wind));
 
         using Data1 = dr::Array<Float, 1>;
         return (m_accel ? data.template eval<Data1>(uv)
@@ -665,7 +793,7 @@ public:
      */
     UnpolarizedSpectrum eval_underlight(const SurfaceInteraction3f &si,
                                         const Vector3f &wi, const Vector3f &wo,
-                                        Mask active) const {
+                                        const WindState &w, Mask active) const {
 
         if constexpr (is_spectral_v<Spectrum>) {
             // Per wavelength; the factor is zero outside [400, 700] nm (6SV)
@@ -673,9 +801,9 @@ public:
             for (size_t c = 0; c < dr::size_v<UnpolarizedSpectrum>; ++c) {
                 Float wl = si.wavelengths[c];
                 Float t_d = eval_transmittance_spectral(
-                    m_downwelling_transmittance_spectral, wi.z(), wi, wl);
+                    m_downwelling_transmittance_spectral, wi.z(), wi, wl, w);
                 Float t_u = eval_transmittance_spectral(
-                    m_upwelling_transmittance_spectral, wo.z(), wi, wl);
+                    m_upwelling_transmittance_spectral, wo.z(), wi, wl, w);
                 result[c] = dr::select(wl < 400.f || wl > 700.f, 0.f,
                                        spectral_term(3, wl, active) * t_u * t_d);
             }
@@ -688,8 +816,8 @@ public:
         if (dr::any_or<false>(outside_range))
             return 0.f;
 
-        Float t_d = eval_transmittance(m_downwelling_transmittance, wi.z(), wi);
-        Float t_u = eval_transmittance(m_upwelling_transmittance, wo.z(), wi);
+        Float t_d = eval_transmittance(m_downwelling_transmittance, wi.z(), wi, w);
+        Float t_u = eval_transmittance(m_upwelling_transmittance, wo.z(), wi, w);
 
         // Compute the underlight term
         Float underlight = (1.f / (dr::square(m_n_real) + dr::square(m_n_imag))) *
@@ -716,11 +844,13 @@ public:
         if (unlikely(dr::none_or<false>(active)) || (!has_diffuse && !has_specular))
             return { bs, 0.f };
 
+        WindState ws = wind(si, active);
+
         // Determine which component should be sampled
-        Float t_i           = eval_transmittance_sampling(si, cos_theta_i);
-        Float whitecap      = eval_whitecaps_sampling(si, active);
+        Float t_i           = eval_transmittance_sampling(si, cos_theta_i, ws);
+        Float whitecap      = eval_whitecaps_sampling(si, ws, active);
         Float prob_diffuse  = whitecap + t_i * (1 - whitecap),
-              prob_specular = (1.f - m_coverage);
+              prob_specular = (1.f - ws.coverage);
 
         // Cater for case where only one lobe is activated
         if (unlikely(has_specular != has_diffuse))
@@ -745,12 +875,12 @@ public:
 
         if (dr::any_or<true>(sample_specular)) {
             MicrofacetDistribution distr(
-                MicrofacetType::Beckmann, dr::SqrtTwo<Float> * m_sigma_u,
-                dr::SqrtTwo<Float> * m_sigma_c, true);
+                MicrofacetType::Beckmann, dr::SqrtTwo<Float> * ws.sigma_u,
+                dr::SqrtTwo<Float> * ws.sigma_c, true);
 
-            Vector3f wi_rot = rotate_wind_direction<false>(si.wi);
+            Vector3f wi_rot = rotate_wind_direction<false>(si.wi, ws);
             auto [H, weight] = distr.sample(wi_rot, sample2);
-            H = rotate_wind_direction<true>(H);
+            H = rotate_wind_direction<true>(H, ws);
 
             Vector3f wo      = reflect(si.wi, H);
 
@@ -797,6 +927,8 @@ public:
 
         // Combine the results
 
+        WindState ws = wind(si, active);
+
         // Make reflectances available for debug purposes
         UnpolarizedSpectrum whitecap_reflectance(0.f);
         UnpolarizedSpectrum underlight_reflectance(0.f);
@@ -804,10 +936,10 @@ public:
 
         if (has_diffuse) {
             if constexpr (is_spectral_v<Spectrum>)
-                whitecap_reflectance = m_coverage * spectral_term(2, si, active);
+                whitecap_reflectance = ws.coverage * spectral_term(2, si, active);
             else
-                whitecap_reflectance = eval_whitecaps();
-            underlight_reflectance = eval_underlight(si, wo_hat, wi_hat, active);
+                whitecap_reflectance = eval_whitecaps(ws);
+            underlight_reflectance = eval_underlight(si, wo_hat, wi_hat, ws, active);
             // Diffuse scattering implies no polarization.
             result += depolarizer<Spectrum>(
                 whitecap_reflectance + (1.f - whitecap_reflectance) * underlight_reflectance
@@ -818,7 +950,7 @@ public:
 
             if constexpr( is_polarized_v<Spectrum> ) {
                 // If sun glint is enabled, compute the glint reflectance
-                glint_reflectance = eval_glint(si, wo_hat, wi_hat, active);
+                glint_reflectance = eval_glint(si, wo_hat, wi_hat, ws, active);
 
                 /* The Stokes reference frame vector of this matrix lies in the meridian plane
                 spanned by wi and n. */
@@ -841,10 +973,10 @@ public:
 
             } else {
                 // If sun glint is enabled, compute the glint reflectance
-                glint_reflectance = eval_glint(si, wo_hat, wi_hat, active);
+                glint_reflectance = eval_glint(si, wo_hat, wi_hat, ws, active);
             }
 
-            result += (1.f - m_coverage) * glint_reflectance;
+            result += (1.f - ws.coverage) * glint_reflectance;
         }
 
         dr::masked(result, active) *= cos_theta_o * dr::InvPi<Float>;
@@ -856,7 +988,7 @@ public:
                 break;
             case 2:
                 result[active] =
-                    (1.f - m_coverage) * glint_reflectance;
+                    (1.f - ws.coverage) * glint_reflectance;
                 break;
             case 3:
                 result[active] = depolarizer<Spectrum>(
@@ -890,11 +1022,12 @@ public:
                      dr::none_or<false>(active)))
             return 0.f;
 
-        Float prob_whitecap = eval_whitecaps_sampling(si, active);
-        Float t_i           = eval_transmittance_sampling(si, cos_theta_i);
+        WindState ws = wind(si, active);
+        Float prob_whitecap = eval_whitecaps_sampling(si, ws, active);
+        Float t_i           = eval_transmittance_sampling(si, cos_theta_i, ws);
 
         Float prob_diffuse  = t_i * (1.f - prob_whitecap) + prob_whitecap,
-              prob_specular = (1.f - m_coverage);
+              prob_specular = (1.f - ws.coverage);
 
         if (unlikely(has_specular != has_diffuse))
             prob_specular = has_specular ? 1.f : 0.f;
@@ -911,11 +1044,11 @@ public:
         Vector3f H = dr::normalize(wo + si.wi);
 
         MicrofacetDistribution distr(
-            MicrofacetType::Beckmann, dr::SqrtTwo<Float> * m_sigma_u,
-            dr::SqrtTwo<Float> * m_sigma_c, true);
+            MicrofacetType::Beckmann, dr::SqrtTwo<Float> * ws.sigma_u,
+            dr::SqrtTwo<Float> * ws.sigma_c, true);
 
-        Vector3f H_rot = rotate_wind_direction<false>(H);
-        Vector3f wi_rot = rotate_wind_direction<false>(si.wi);
+        Vector3f H_rot = rotate_wind_direction<false>(H, ws);
+        Vector3f wi_rot = rotate_wind_direction<false>(si.wi, ws);
 
         prob_specular *=
             distr.eval(H_rot) * distr.smith_g1(wi_rot, H_rot) / (4.f * cos_theta_i);
@@ -926,11 +1059,11 @@ public:
     }
 
     template<bool ccw>
-    Vector3f rotate_wind_direction(Vector3f w) const {
+    Vector3f rotate_wind_direction(Vector3f w, const WindState &ws) const {
         constexpr ScalarFloat sign = ccw ? 1 : -1;
 
-        Float c_a = m_c_wind;
-        Float s_a = sign * m_s_wind;
+        Float c_a = ws.c;
+        Float s_a = sign * ws.s;
 
         return Vector3f(
             c_a*w.x() - s_a*w.y(),
@@ -944,8 +1077,11 @@ public:
         oss << "OceanLegacy[" << std::endl
             << "  component = " << string::indent(m_component) << "," << std::endl
             << "  wavelength = " << string::indent(m_wavelength) << "," << std::endl
-            << "  wind_speed = " << string::indent(m_wind_speed) << "," << std::endl
-            << "  wind_direction = " << string::indent(m_wind_direction) << "," << std::endl
+            << "  wind_speed = " << (m_wind_speed_map ? string::indent(m_wind_speed_map)
+                                                        : string::indent(m_wind_speed)) << "," << std::endl
+            << "  wind_direction = " << (m_wind_direction_map ? string::indent(m_wind_direction_map)
+                                                                : string::indent(m_wind_direction)) << "," << std::endl
+            << "  wind tables = " << m_n_wind << "," << std::endl
             << "  chlorinity = " << string::indent(m_chlorinity) << "," << std::endl
             << "  pigmentation = " << string::indent(m_pigmentation) << "," << std::endl
             << "  shadowing = " << string::indent(m_shadowing) << "," << std::endl
@@ -976,8 +1112,17 @@ private:
     ScalarFloat m_sigma_u = 1.f;
     ScalarFloat m_r_omega = 0.f;
 
-    Texture2f m_downwelling_transmittance;
-    Texture2f m_upwelling_transmittance;
+    // Wind maps (null: the scalars above); tabulated wind speeds
+    // MI_OCEAN_WIND_MIN + j step, j < m_n_wind
+    ref<Texture> m_wind_speed_map;
+    ref<Texture> m_wind_direction_map;
+    ScalarFloat m_wind_speed_max;
+    ScalarFloat m_wind_speed_step;
+    ScalarFloat m_wind_node_max = 37.54f;
+    size_t m_n_wind = 1;
+
+    Texture3f m_downwelling_transmittance;
+    Texture3f m_upwelling_transmittance;
 
     // Spectral variants: per-wavelength tables (see update_spectral())
     DynamicBuffer<Float> m_spectral;
@@ -991,7 +1136,8 @@ private:
     // Underlight constants
     static constexpr ScalarFloat m_underlight_alpha = 0.485f;
 
-    MI_TRAVERSE_CB(Base, m_wind_speed, m_wind_direction, m_chlorinity, m_pigmentation)
+    MI_TRAVERSE_CB(Base, m_wind_speed, m_wind_direction, m_chlorinity, m_pigmentation,
+                   m_wind_speed_map, m_wind_direction_map)
 };
 
 MI_EXPORT_PLUGIN(OceanBSDF)
