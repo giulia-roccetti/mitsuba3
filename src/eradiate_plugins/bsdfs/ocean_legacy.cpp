@@ -8,6 +8,7 @@
 #include <mitsuba/eradiate/oceanprops.h>
 #include <drjit/dynamic.h>
 #include <drjit/texture.h>
+#include <nanothread/nanothread.h>
 
 // Transmittance angular resolution
 // i.e. texture resolution
@@ -483,16 +484,19 @@ public:
             m_wind_node_max = nodes.back();
             constexpr size_t M = MI_OCEAN_TRANSMITTANCE_RES * MI_OCEAN_TRANSMITTANCE_RES;
             std::vector<ScalarFloat> down(m_n_wind * M), up(m_n_wind * M);
-            for (size_t j = 0; j < m_n_wind; ++j) {
-                FloatX d = eval_ocean_transmittance<FloatX, Spectrum>(
-                    zeniths_x, azimuths_y, m_n_real, m_n_imag, nodes[j], false,
-                    m_shadowing);
-                FloatX u = eval_ocean_transmittance<FloatX, Spectrum>(
-                    zeniths_x, azimuths_y, m_n_real, m_n_imag, nodes[j], true,
-                    m_shadowing);
-                std::copy(d.data(), d.data() + M, down.data() + j * M);
-                std::copy(u.data(), u.data() + M, up.data() + j * M);
-            }
+            dr::parallel_for(
+                dr::blocked_range<size_t>(0, 2 * m_n_wind, 1),
+                [&](const dr::blocked_range<size_t> &range) {
+                    for (size_t k = range.begin(); k != range.end(); ++k) {
+                        size_t j = k / 2;
+                        bool upwelling = (k % 2) == 1;
+                        FloatX t = eval_ocean_transmittance<FloatX, Spectrum>(
+                            zeniths_x, azimuths_y, m_n_real, m_n_imag, nodes[j],
+                            upwelling, m_shadowing);
+                        std::copy(t.data(), t.data() + M,
+                                  (upwelling ? up : down).data() + j * M);
+                    }
+                });
 
             size_t shape[4] = { m_n_wind, MI_OCEAN_TRANSMITTANCE_RES,
                                 MI_OCEAN_TRANSMITTANCE_RES, 1 };
@@ -559,21 +563,26 @@ public:
         constexpr size_t M = MI_OCEAN_TRANSMITTANCE_RES * MI_OCEAN_TRANSMITTANCE_RES;
         constexpr size_t NL = MI_OCEAN_TRANSMITTANCE_WSIZE;
         std::vector<ScalarFloat> down(m_n_wind * NL * M), up(m_n_wind * NL * M);
+        std::vector<ScalarFloat> ior_r(NL), ior_i(NL);
         for (size_t j = 0; j < NL; ++j) {
             ScalarFloat wl = MI_OCEAN_TRANSMITTANCE_WMIN + MI_OCEAN_TRANSMITTANCE_WSTEP * j;
-            auto [n_real, n_imag] = water_ior<Float, Spectrum, ScalarFloat>(
+            std::tie(ior_r[j], ior_i[j]) = water_ior<Float, Spectrum, ScalarFloat>(
                 m_ocean_props, wl, m_chlorinity);
-            for (size_t b = 0; b < m_n_wind; ++b) {
-                FloatX d = eval_ocean_transmittance<FloatX, Spectrum>(
-                    zeniths_x, azimuths_y, n_real, n_imag, nodes[b], false,
-                    m_shadowing);
-                FloatX u = eval_ocean_transmittance<FloatX, Spectrum>(
-                    zeniths_x, azimuths_y, n_real, n_imag, nodes[b], true,
-                    m_shadowing);
-                std::copy(d.data(), d.data() + M, down.data() + (b * NL + j) * M);
-                std::copy(u.data(), u.data() + M, up.data() + (b * NL + j) * M);
-            }
         }
+        dr::parallel_for(
+            dr::blocked_range<size_t>(0, 2 * NL * m_n_wind, 1),
+            [&](const dr::blocked_range<size_t> &range) {
+                for (size_t k = range.begin(); k != range.end(); ++k) {
+                    size_t s = k / 2;                  // slice: b * NL + j
+                    size_t j = s % NL, b = s / NL;
+                    bool upwelling = (k % 2) == 1;
+                    FloatX t = eval_ocean_transmittance<FloatX, Spectrum>(
+                        zeniths_x, azimuths_y, ior_r[j], ior_i[j], nodes[b],
+                        upwelling, m_shadowing);
+                    std::copy(t.data(), t.data() + M,
+                              (upwelling ? up : down).data() + s * M);
+                }
+            });
 
         size_t shape[4] = { m_n_wind * NL, MI_OCEAN_TRANSMITTANCE_RES,
                             MI_OCEAN_TRANSMITTANCE_RES, 1 };
