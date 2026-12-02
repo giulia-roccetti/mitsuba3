@@ -23,9 +23,11 @@ Oceanic reflection model (:monosp:`ocean_mishchenko`)
 .. pluginparameters::
 
  * - wind_speed
-   - |float|
-   - Specifies the wind speed at which to evaluate the oceanic reflectance. Range: [0, 37.54] m/s. Default: 0.1 m/s
-   - |exposed|, |differentiable|
+   - |float| or |texture|
+   - Specifies the wind speed at which to evaluate the oceanic reflectance. Range: [0, 37.54] m/s. Default: 0.1 m/s.
+     A texture makes it a wind map, evaluated at each surface point (``eval_1``, e.g. a single-channel bitmap on the
+     shape's uv); map speeds are clamped to [0.01, 37.54] m/s, NaN takes 0.01 m/s.
+   - |exposed|, |differentiable| (a number); |exposed| (a map)
 
  * - eta, k
    - |spectrum| or |texture|
@@ -97,7 +99,11 @@ public:
      */
     MishchenkoOceanBSDF(const Properties &props) : Base(props) {
         // Retrieve parameters
-        m_wind_speed = props.get<ScalarFloat>("wind_speed", 0.1f);
+        if (props.has_property("wind_speed") &&
+            props.type("wind_speed") == Properties::Type::Object)
+            m_wind_speed_map = props.get_texture<Texture>("wind_speed");
+        else
+            m_wind_speed = props.get<ScalarFloat>("wind_speed", 0.1f);
         m_eta        = props.get_texture<Texture>("eta", 1.33f);
         m_k          = props.get_texture<Texture>("k", 0.f);
         m_ext_eta    = props.get_texture<Texture>("ext_ior", 1.000277f);
@@ -115,7 +121,10 @@ public:
     }
 
     void traverse(TraversalCallback *cb) override {
-        cb->put("wind_speed", m_wind_speed, ParamFlags::Differentiable);
+        if (m_wind_speed_map)
+            cb->put("wind_speed", m_wind_speed_map.get(), ParamFlags::NonDifferentiable);
+        else
+            cb->put("wind_speed", m_wind_speed, ParamFlags::Differentiable);
         cb->put("eta", m_eta, ParamFlags::Differentiable);
         cb->put("k", m_k, ParamFlags::Differentiable);
         cb->put("ext_ior", m_ext_eta, ParamFlags::Differentiable);
@@ -136,6 +145,15 @@ public:
         m_sigma = dr::SqrtTwo<Float> * dr::sqrt(0.5f * cox_munk_msslope_squared(m_wind_speed));
     }
 
+    /// Beckmann roughness at `si`: the precomputed one, or from the wind map at this point
+    Float sigma(const SurfaceInteraction3f &si, Mask active) const {
+        if (!m_wind_speed_map)
+            return Float(m_sigma);
+        Float u = m_wind_speed_map->eval_1(si, active);
+        u = dr::select(dr::isnan(u), 0.01f, dr::clip(u, 0.01f, 37.54f));
+        return dr::SqrtTwo<Float> * dr::sqrt(0.5f * cox_munk_msslope_squared(u));
+    }
+
     std::pair<BSDFSample3f, Spectrum> sample(const BSDFContext &ctx,
                                              const SurfaceInteraction3f &si,
                                              Float /*sample1*/,
@@ -154,7 +172,7 @@ public:
         /* Construct a microfacet distribution matching the
            roughness values at the current surface position. */
         MicrofacetDistribution distr(MicrofacetType::Beckmann,
-                                     m_sigma,
+                                     sigma(si, active),
                                      true);
 
         // Sample M, the microfacet normal
@@ -234,7 +252,7 @@ public:
 
         MicrofacetDistribution distr(
             MicrofacetType::Beckmann,
-            m_sigma,
+            sigma(si, active),
             true
         );
 
@@ -306,7 +324,7 @@ public:
 
         MicrofacetDistribution distr(
             MicrofacetType::Beckmann,
-            m_sigma,
+            sigma(si, active),
             true
         );
 
@@ -319,7 +337,8 @@ public:
     std::string to_string() const override {
         std::ostringstream oss;
         oss << "OceanMishchenko[" << std::endl
-            << "  wind_speed = " << string::indent(m_wind_speed) << std::endl
+            << "  wind_speed = " << (m_wind_speed_map ? string::indent(m_wind_speed_map)
+                                                      : string::indent(m_wind_speed)) << std::endl
             << "  eta = " << string::indent(m_eta) << std::endl
             << "  k = " << string::indent(m_k) << std::endl
             << "  ext_ior = " << string::indent(m_ext_eta) << std::endl
@@ -330,7 +349,8 @@ public:
     MI_DECLARE_CLASS(MishchenkoOceanBSDF)
 private:
     //  User-provided fields
-    ScalarFloat m_wind_speed;
+    ScalarFloat m_wind_speed = 0.1f;
+    ref<Texture> m_wind_speed_map;     // a wind map (else m_wind_speed everywhere)
     ref<Texture> m_eta;
     ref<Texture> m_k;
     ref<Texture> m_ext_eta;
@@ -339,7 +359,7 @@ private:
     ScalarFloat m_sigma;
     OceanProperties<Float, Spectrum> m_ocean_props;
 
-    MI_TRAVERSE_CB(Base, m_wind_speed, m_eta, m_k, m_ext_eta)
+    MI_TRAVERSE_CB(Base, m_wind_speed, m_wind_speed_map, m_eta, m_k, m_ext_eta)
 };
 
 MI_EXPORT_PLUGIN(MishchenkoOceanBSDF)
